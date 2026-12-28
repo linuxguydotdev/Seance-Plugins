@@ -1,0 +1,1541 @@
+;;;; modal.lisp — vim's modes for the terminal, softly: you type as always until you press
+;;;; Escape at the prompt. Then vim's keys move, select and yank, also in the scrollback,
+;;;; and Space is the leader key. i goes back to typing. Vim itself keeps its Escape, and so
+;;;; does a shell with vi keys: there, press it twice.
+;;;;
+;;;; It only reads what's on screen, so there's no deleting or changing. The keys are at
+;;;; the end of this file, in ordinary keymaps.
+
+(in-package :seance)
+
+;;; ---------------------------------------------------------------------------
+;;; Settings
+
+(defvar *modal-escape* :prompt
+  "When Escape goes to normal mode. :PROMPT is while the shell waits for a command, so that
+programs it runs get their Escape. :ALWAYS is also while they run, except for those that have
+the whole screen. With NIL, only the command modal-normal does.")
+
+(defvar *modal-shell-keys* :guess
+  "The keys your shell edits its line with: :VI after bindkey -v or set -o vi, or :EMACS, which
+shells have if you don't choose. With :VI, the first Escape goes to the shell, and a second
+one right after it to normal mode. :GUESS looks in the shell's configuration.")
+
+(defvar *modal-clipboard* t
+  "T makes y copy to the clipboard, and p paste from it, unless you name a register first.")
+
+(defvar *modal-word-characters* "_"
+  "What's part of a word besides letters and digits. Add \"-./~\" to take in file names.")
+
+;;; ---------------------------------------------------------------------------
+;;; What there is to remember. The mode and the point belong to a buffer. A place is
+;;; (row column), and rows count from the top of the scrollback, so that a place stays on
+;;; its text when the view scrolls. Once the scrollback is full, new output takes rows off
+;;; the top, and MODAL-FOLLOW-MARK corrects the places.
+
+(defclass modal-state ()
+  ((mode :initform :insert :accessor modal-mode
+         :documentation ":INSERT, :NORMAL, :VISUAL or :VISUAL-LINE.")
+   (point :initform nil :accessor modal-place
+          :documentation "Where you are, or NIL to be wherever the shell's cursor is.")
+   (mark :initform nil :accessor modal-mark
+         :documentation "Libghostty-vt's reference to the point, which stays on its text.")
+   (anchor :initform nil :accessor modal-anchor :documentation "Where the selection began.")
+   (region :initform nil :accessor modal-region
+           :documentation "The selection's first and last place, or NIL.")
+   (full-screen :initform nil :accessor modal-full-screen
+                :documentation "Whether a program such as vim had the screen when this began.")
+   (shell-waits :initform nil :accessor modal-shell-waits
+                :documentation "True if our Escape left the shell in its own vi command mode.")
+   (goal :initform nil :accessor modal-goal
+         :documentation "The column that j and k try to stay in, or :END after $."))
+  (:documentation "The mode of one buffer, and where you are in it."))
+
+(defvar *modal-states* (make-hash-table :test 'eq :weakness :key :synchronized t)
+  "The MODAL-STATE of each terminal.")
+
+(defun modal-state (&optional (terminal *terminal*))
+  (or (gethash terminal *modal-states*)
+      (setf (gethash terminal *modal-states*) (make-instance 'modal-state))))
+
+(defun modal-insert-p () (eq :insert (modal-mode (modal-state))))
+(defun modal-visual-p () (member (modal-mode (modal-state)) '(:visual :visual-line)))
+
+;;; What you've typed of a command that isn't complete yet, such as "a3y
+
+(define-window-variable *modal-count* nil "The number typed before a command, or NIL.")
+(define-window-variable *modal-register* nil "The register named with \", or NIL.")
+(define-window-variable *modal-operator* nil "True after y, until a motion says how far.")
+(define-window-variable *modal-operator-count* nil "The number that was typed before y.")
+(define-window-variable *modal-reader* nil
+  "A function that gets the next character, after f or \".")
+(define-window-variable *modal-unfinished* nil "Set by a command that needs more keys.")
+(define-window-variable *modal-escaped* nil
+  "The terminal whose shell got the last key, if that was Escape.")
+
+(defun modal-forget ()
+  "Drop an incomplete command."
+  (setf *modal-count* nil *modal-register* nil *modal-operator* nil
+        *modal-operator-count* nil *modal-reader* nil *modal-unfinished* nil))
+
+(defun modal-count ()
+  (* (or *modal-count* 1) (or *modal-operator-count* 1)))
+
+(defun modal-read-character (function)
+  "Call FUNCTION with the next character that's typed."
+  (setf *modal-reader* function *modal-unfinished* t))
+
+;;; ---------------------------------------------------------------------------
+;;; Reading text, also where it's scrolled out of view. Seance's cells only hold what's in
+;;; view, so this scrolls to the rows it needs, copies them, and scrolls back before
+;;; anything is drawn. A command keeps what it has read until it's done.
+
+(defclass modal-text ()
+  ((offset :initarg :offset :accessor modal-text-offset
+           :documentation "The first row to have in view when the command is done.")
+   (scrolled :initform nil :accessor modal-text-scrolled)
+   (total :initarg :total :reader modal-text-total)
+   (visible :initarg :visible :reader modal-text-visible)
+   (cursor :initarg :cursor :reader modal-text-cursor)
+   (last-row :initform nil :accessor modal-text-last-row)
+   (rows :initform (make-hash-table) :reader modal-text-rows
+         :documentation "Row number to (cells . wrapped)."))
+  (:documentation "What a command has read of the terminal."))
+
+(defvar *modal-text* nil "The MODAL-TEXT of the command that's running.")
+
+(defmacro with-modal-text (&body body)
+  "Run BODY, in which MODAL-ROW and what's built on it can read any row."
+  `(call-with-modal-text (lambda () ,@body)))
+
+(defun call-with-modal-text (function)
+  (if *modal-text*
+      (funcall function)
+      (multiple-value-bind (offset total visible) (modal-view)
+        (let ((*modal-text* (make-instance 'modal-text :offset offset :total total
+                                                       :visible visible
+                                                       :cursor (modal-cursor))))
+          (unwind-protect (funcall function)
+            (when (or (modal-text-scrolled *modal-text*)
+                      (/= offset (modal-text-offset *modal-text*)))
+              (modal-scroll-now (modal-text-offset *modal-text*))
+              (update-screen)))))))
+
+(defun modal-view ()
+  "The first row in view, how many rows there are, and how many are in view."
+  (if *modal-text*
+      (values (modal-text-offset *modal-text*) (modal-text-total *modal-text*)
+              (modal-text-visible *modal-text*))
+      (vt:terminal-scrollbar (terminal-handle *terminal*))))
+
+(defun modal-scroll-now (row)
+  (multiple-value-bind (offset total visible)
+      (vt:terminal-scrollbar (terminal-handle *terminal*))
+    (declare (ignore offset))
+    ;; Being at the bottom is special: only then does the view follow new output.
+    (if (>= (+ row visible) total)
+        (vt:scroll-to-bottom (terminal-handle *terminal*))
+        (vt:scroll-to-row (terminal-handle *terminal*) (max 0 row)))
+    (setf (terminal-stale *terminal*) t)))
+
+(defun modal-scroll-to (row)
+  "Have ROW at the top of the view, or as near as it gets."
+  (multiple-value-bind (offset total visible) (modal-view)
+    (let ((row (max 0 (min row (- total visible)))))
+      (cond ((= row offset))
+            (*modal-text* (setf (modal-text-offset *modal-text*) row))
+            (t (modal-scroll-now row))))))
+
+(defun modal-cursor ()
+  "The place of the shell's cursor, or NIL if it's hidden or out of view."
+  (cond (*modal-text* (modal-text-cursor *modal-text*))
+        (t (update-screen)
+           (when (terminal-cursor *terminal*)
+             (destructuring-bind (column row) (terminal-cursor *terminal*)
+               (list (+ row (modal-view)) column))))))
+
+(defun modal-point ()
+  "The place you're at in the current terminal."
+  (or (modal-place (modal-state))
+      (modal-cursor)
+      (multiple-value-bind (offset total visible) (modal-view)
+        (list (min (1- total) (+ offset visible -1)) 0))))
+
+(defun modal-read-rows (row)
+  "Copy ROW and those around it."
+  (destructuring-bind (total visible) (list (modal-text-total *modal-text*)
+                                            (modal-text-visible *modal-text*))
+    ;; A screenful at a time, always divided the same way, whichever way we're going.
+    (let ((first (max 0 (min (* visible (floor row visible)) (- total visible)))))
+      (modal-scroll-now first)
+      (setf (modal-text-scrolled *modal-text*) t)
+      (update-screen)
+      (loop for cells across (terminal-screen *terminal*)
+            for wrapped across (terminal-wrapped *terminal*)
+            for y from first
+            do (setf (gethash y (modal-text-rows *modal-text*))
+                     (cons (map 'vector 'modal-cell-text cells) wrapped))))))
+
+(defun modal-cell-text (cell)
+  "What CELL says, or NIL for the second half of a wide character."
+  (cond ((member (cell-width cell) '(:spacer-tail :spacer-head)) nil)
+        ((string= "" (cell-text cell)) " ")
+        (t (cell-text cell))))
+
+(defun modal-row (row)
+  "The text of each cell in ROW, as a vector, and whether its text goes on in the next row."
+  (let ((rows (modal-text-rows *modal-text*)))
+    (when (< -1 row (modal-text-total *modal-text*))
+      (unless (gethash row rows) (modal-read-rows row)))
+    (destructuring-bind (cells . wrapped) (gethash row rows '(#() . nil))
+      (values cells wrapped))))
+
+(defun modal-row-length (row)
+  "How many cells of ROW there are up to the last one with something in it."
+  (let ((last (position-if (lambda (text) (and text (string/= text " "))) (modal-row row)
+                           :from-end t)))
+    (if last (1+ last) 0)))
+
+(defun modal-last-row ()
+  "The last row with text or the cursor. Below it, the screen is empty."
+  (or (modal-text-last-row *modal-text*)
+      (setf (modal-text-last-row *modal-text*)
+            (max (or (first (modal-cursor)) 0)
+                 (loop for row from (1- (modal-text-total *modal-text*)) downto 0
+                       when (plusp (modal-row-length row)) return row
+                       finally (return 0))))))
+
+;;; A line is what a program printed as one, even if it takes several rows.
+
+(defstruct modal-line
+  (text "")                             ; without spaces at the end
+  places                                ; the place of each character, as a vector
+  first last)                           ; its rows
+
+(defun modal-line-at (row)
+  "The line that ROW is part of, or NIL if there's no such row."
+  (when (<= 0 row (modal-last-row))
+    (let ((first row) (characters '()) (places '()))
+      (loop while (and (plusp first) (nth-value 1 (modal-row (1- first))))
+            do (decf first))
+      (loop for y from first
+            do (multiple-value-bind (cells wrapped) (modal-row y)
+                 (loop for text across cells
+                       for column from 0
+                       do (loop for character across (or text "")
+                                do (push character characters)
+                                   (push (list y column) places)))
+                 (unless (and wrapped (< y (modal-last-row)))
+                   (let* ((text (coerce (nreverse characters) 'string))
+                          (end (length (string-right-trim " " text))))
+                     (return (make-modal-line
+                              :text (subseq text 0 end)
+                              :places (subseq (coerce (nreverse places) 'vector) 0 end)
+                              :first first :last y)))))))))
+
+(defun modal-line-length (line) (length (modal-line-text line)))
+(defun modal-next-line (line) (modal-line-at (1+ (modal-line-last line))))
+(defun modal-previous-line (line) (modal-line-at (1- (modal-line-first line))))
+
+(defun modal-line-place (line index)
+  "Where character number INDEX of LINE is, or the last one if there aren't that many."
+  (if (zerop (modal-line-length line))
+      (list (modal-line-first line) 0)
+      (aref (modal-line-places line) (max 0 (min index (1- (modal-line-length line)))))))
+
+(defun modal-before-p (place other)
+  (or (< (first place) (first other))
+      (and (= (first place) (first other)) (< (second place) (second other)))))
+
+(defun modal-line-index (line place)
+  "The number of the character at PLACE, or LINE's length if that's after its end."
+  (or (position-if-not (lambda (other) (modal-before-p other place)) (modal-line-places line))
+      (modal-line-length line)))
+
+(defun modal-here ()
+  "The line you're on, and the number of the character you're at in it."
+  (let ((line (modal-line-at (min (first (modal-point)) (modal-last-row)))))
+    (values line (modal-line-index line (modal-point)))))
+
+(defun modal-scan (line index step function)
+  "Call FUNCTION with each character and its place, from INDEX in LINE on, forward if STEP is
+1 and back if it's -1, until it returns something. Return that."
+  (loop while line
+        do (loop while (< -1 index (modal-line-length line))
+                 do (let ((result (funcall function (char (modal-line-text line) index)
+                                           (modal-line-place line index))))
+                      (when result (return-from modal-scan result)))
+                    (incf index step))
+           (setf line (if (plusp step) (modal-next-line line) (modal-previous-line line))
+                 index (if (and line (minusp step)) (1- (modal-line-length line)) 0))))
+
+;;; ---------------------------------------------------------------------------
+;;; Going places
+
+(defun modal-clamp (place)
+  "The nearest place to PLACE where you can be."
+  (destructuring-bind (row column) place
+    (let* ((row (max 0 (min row (modal-last-row))))
+           (cursor (modal-cursor))
+           (end (max (1- (modal-row-length row))
+                     (if (eql row (first cursor)) (second cursor) 0)))
+           (column (max 0 (min column end)))
+           (cells (modal-row row)))
+      (loop while (and (plusp column) (null (aref cells column))) ; half a character
+            do (decf column))
+      (list row column))))
+
+(defun modal-go (place)
+  "Be at PLACE, and scroll if it's out of view."
+  (let ((state (modal-state)) (place (modal-clamp place)))
+    (setf (modal-place state) place)
+    (modal-set-mark)
+    (modal-follow-point)
+    (modal-update-region)
+    place))
+
+;;; The mark. The binding leaves these functions out. GhosttyPoint, which they take by value,
+;;; is laid out like the binding's SCROLL-VIEWPORT: a tag, and then the column and the row in
+;;; the two halves of a word. Tag 2 is for rows that count from the top of the scrollback.
+
+(cffi:defcfun ("ghostty_terminal_grid_ref_track" modal-track) :int
+  (terminal :pointer) (point (:struct vt::scroll-viewport)) (reference :pointer))
+(cffi:defcfun ("ghostty_tracked_grid_ref_point" modal-tracked-point) :int
+  (reference :pointer) (tag :int) (point :pointer))
+(cffi:defcfun ("ghostty_tracked_grid_ref_free" modal-free-reference) :void
+  (reference :pointer))
+
+(defun modal-set-mark ()
+  "Put the mark where the point is, or remove it if the point goes with the cursor."
+  (let ((state (modal-state)))
+    (when (modal-mark state) (modal-free-reference (shiftf (modal-mark state) nil)))
+    (when (modal-place state)
+      (destructuring-bind (row column) (modal-place state)
+        (cffi:with-foreign-object (reference :pointer)
+          (when (zerop (modal-track (terminal-handle *terminal*)
+                                    (list 'vt::tag 2 'vt::padding 0
+                                          'vt::delta (logior column (ash row 32)) 'vt::rest 0)
+                                    reference))
+            (setf (modal-mark state) (cffi:mem-ref reference :pointer))))))))
+
+(defun modal-mark-place ()
+  "Where the mark is now, or NIL if its text is gone."
+  (let ((mark (modal-mark (modal-state))))
+    (when mark
+      (cffi:with-foreign-object (point :uint32 2)
+        (when (zerop (modal-tracked-point mark 2 point))
+          (list (cffi:mem-aref point :uint32 1) (cffi:mem-aref point :uint16 0)))))))
+
+(defun modal-follow-mark ()
+  "Move the places along if their text went to other rows."
+  (let* ((state (modal-state))
+         (old (modal-place state))
+         (new (when old (or (modal-mark-place) (list 0 0))))
+         (rows (if old (- (first new) (first old)) 0)))
+    (unless (zerop rows)
+      (flet ((moved (place) (list (max 0 (+ (first place) rows)) (second place))))
+        (setf (modal-place state) new
+              (modal-region state) (mapcar #'moved (modal-region state)))
+        (when (modal-anchor state)
+          (setf (modal-anchor state) (moved (modal-anchor state))))))))
+
+(defun modal-forget-place ()
+  "Go with the shell's cursor again."
+  (setf (modal-place (modal-state)) nil
+        (modal-goal (modal-state)) nil)
+  (modal-set-mark))
+
+(defun modal-follow-point ()
+  "Scroll as little as needed to have the point in view."
+  (let ((place (modal-place (modal-state))))
+    (when place
+      (multiple-value-bind (offset total visible) (modal-view)
+        (declare (ignore total))
+        (cond ((< (first place) offset) (modal-scroll-to (first place)))
+              ((>= (first place) (+ offset visible))
+               (modal-scroll-to (- (first place) visible -1))))))))
+
+(defun modal-follow-view ()
+  "The view was scrolled, so move the point into it if it's out."
+  (with-modal-text
+    (multiple-value-bind (offset total visible) (modal-view)
+      (declare (ignore total))
+      (destructuring-bind (row column) (modal-point)
+        (modal-go (list (max offset (min row (+ offset visible -1))) column))))))
+
+(defun modal-order (place other)
+  (if (modal-before-p other place) (list other place) (list place other)))
+
+(defun modal-whole-lines (region)
+  "REGION, made bigger to have all of the lines it touches."
+  (let ((first (modal-line-at (first (first region))))
+        (last (modal-line-at (min (first (second region)) (modal-last-row)))))
+    (when (and first last)
+      (list (list (modal-line-first first) 0)
+            (list (modal-line-last last) (1- (terminal-columns *terminal*)))))))
+
+(defun modal-update-region ()
+  "Note what's selected, for drawing and copying it."
+  (let ((state (modal-state)))
+    (setf (modal-region state)
+          (when (modal-visual-p)
+            (let ((region (modal-order (modal-anchor state) (modal-point))))
+              (if (eq :visual-line (modal-mode state))
+                  (with-modal-text (modal-whole-lines region))
+                  region))))))
+
+(defvar *modal-motions* '() "Commands that can follow y.")
+
+(defun modal-move (kind function)
+  "Go to the place that FUNCTION returns, if it returns one. After y, yank up to there
+instead: KIND is :INCLUSIVE to take the character there too, :EXCLUSIVE not to, and :LINE to
+take whole lines. A :LINE motion keeps to the column you came from."
+  (with-modal-text
+    (let ((state (modal-state))
+          (from (modal-point))
+          (place (funcall function)))
+      (cond ((null place))
+            (*modal-operator*
+             (destructuring-bind (start end) (modal-order from place)
+               (if (and (eq kind :exclusive) (equal start end))
+                   (modal-forget)
+                   (modal-yank-region (list start (if (eq kind :exclusive)
+                                                      (list (first end) (1- (second end)))
+                                                      end))
+                                      (eq kind :line)))))
+            (t (unless (eq kind :line) (setf (modal-goal state) nil))
+               (modal-go place))))))
+
+(defmacro define-modal-motion (name kind documentation &body body)
+  "Define a command that goes to the place BODY returns, or stays if that's NIL."
+  `(progn
+     (defcommand ,name () ,documentation (modal-move ,kind (lambda () ,@body)))
+     (pushnew ',name *modal-motions*)
+     ',name))
+
+(defun modal-row-away (rows)
+  "The place ROWS below, in the column you've kept to."
+  (let ((state (modal-state)))
+    (destructuring-bind (row column) (modal-point)
+      (unless (modal-goal state) (setf (modal-goal state) column))
+      (modal-in-row (+ row rows)))))
+
+(defun modal-in-row (row)
+  (let ((goal (or (modal-goal (modal-state)) (second (modal-point)))))
+    (list row (if (eq goal :end) (terminal-columns *terminal*) goal))))
+
+(define-modal-motion modal-down :line "Go down a row." (modal-row-away (modal-count)))
+(define-modal-motion modal-up :line "Go up a row." (modal-row-away (- (modal-count))))
+
+(define-modal-motion modal-left :exclusive "Go left."
+  (destructuring-bind (row column) (modal-point)
+    (list row (max 0 (- column (modal-count))))))
+
+(define-modal-motion modal-right :exclusive "Go right."
+  (destructuring-bind (row column) (modal-point)
+    (let ((cells (modal-row row)))
+      (loop repeat (modal-count)
+            do (incf column)
+               (loop while (and (< column (length cells)) (null (aref cells column)))
+                     do (incf column)))
+      (list row (if *modal-operator* (min column (modal-row-length row)) column)))))
+
+(define-modal-motion modal-line-beginning :exclusive "Go to the start of the line."
+  (modal-line-place (modal-here) 0))
+
+(define-modal-motion modal-line-text-start :exclusive "Go to the first character of the line."
+  (let ((line (modal-here)))
+    (modal-line-place line (or (position #\Space (modal-line-text line) :test #'char/=) 0))))
+
+(define-modal-motion modal-line-end-inclusive :inclusive "Go to the end of the line."
+  (let ((line (modal-here)))
+    (loop repeat (1- (modal-count))
+          do (setf line (or (modal-next-line line) line)))
+    (modal-line-place line (modal-line-length line))))
+
+(defcommand modal-line-end ()
+  "Go to the end of the line, and stay at line ends with j and k."
+  (modal-line-end-inclusive)
+  (setf (modal-goal (modal-state)) :end))
+(pushnew 'modal-line-end *modal-motions*)
+
+(define-modal-motion modal-first-line :line
+    "Go to the top of the scrollback, or to a row by number."
+  (modal-in-row (1- (modal-count))))
+
+(define-modal-motion modal-last-line :line "Go to the last row, or to a row by number."
+  (modal-in-row (if *modal-count* (1- *modal-count*) (modal-last-row))))
+
+(define-modal-motion modal-view-top :line "Go to the top row in view."
+  (modal-in-row (+ (modal-view) (modal-count) -1)))
+
+(define-modal-motion modal-view-middle :line "Go to the middle row in view."
+  (multiple-value-bind (offset total visible) (modal-view)
+    (declare (ignore total))
+    (modal-in-row (floor (+ offset (min (+ offset visible -1) (modal-last-row))) 2))))
+
+(define-modal-motion modal-view-bottom :line "Go to the bottom row in view."
+  (multiple-value-bind (offset total visible) (modal-view)
+    (declare (ignore total))
+    (modal-in-row (max offset (- (min (+ offset visible -1) (modal-last-row))
+                                 (1- (modal-count)))))))
+
+(defun modal-screens-away (screens)
+  "The place SCREENS below, scrolled by as much."
+  (multiple-value-bind (offset total visible) (modal-view)
+    (declare (ignore total))
+    (let ((rows (truncate (* screens visible (modal-count)))))
+      (modal-scroll-to (+ offset rows))
+      (modal-row-away rows))))
+
+(define-modal-motion modal-half-screen-down :line "Go down half a screen."
+  (modal-screens-away 1/2))
+(define-modal-motion modal-half-screen-up :line "Go up half a screen."
+  (modal-screens-away -1/2))
+(define-modal-motion modal-screen-down :line "Go down a screen." (modal-screens-away 1))
+(define-modal-motion modal-screen-up :line "Go up a screen." (modal-screens-away -1))
+
+(defcommand modal-scroll-line-down () "Scroll down a row." (scroll-view (modal-count)))
+(defcommand modal-scroll-line-up () "Scroll up a row." (scroll-view (- (modal-count))))
+
+(defun modal-scroll-point-to (rows)
+  "Scroll so that the point is ROWS below the top of the view."
+  (with-modal-text
+    (modal-go (modal-point))
+    (modal-scroll-to (- (first (modal-point)) rows))
+    (modal-follow-point)))
+
+(defcommand modal-point-to-top ()
+  "Scroll so that this row is at the top."
+  (modal-scroll-point-to 0))
+(defcommand modal-point-to-middle ()
+  "Scroll so that this row is in the middle."
+  (modal-scroll-point-to (floor (terminal-lines *terminal*) 2)))
+(defcommand modal-point-to-bottom ()
+  "Scroll so that this row is at the bottom."
+  (modal-scroll-point-to (1- (terminal-lines *terminal*))))
+
+;;; Words. A word is letters, or else punctuation. A big one is anything between spaces.
+
+(defun modal-kind (character big)
+  (cond ((char= character #\Space) :space)
+        ((or big (alphanumericp character) (find character *modal-word-characters*)) :word)
+        (t :punctuation)))
+
+(defun modal-run-end (text index big &optional (step 1))
+  "The first index from INDEX on, going by STEP, that isn't the same kind of character."
+  (loop with kind = (modal-kind (char text index) big)
+        while (and (< -1 index (length text)) (eq kind (modal-kind (char text index) big)))
+        do (incf index step)
+        finally (return index)))
+
+(defun modal-word-forward-from (line index big)
+  "The line and index where the next word starts. An empty line counts as one."
+  (let ((text (modal-line-text line)))
+    (when (and (< index (length text)) (char/= #\Space (char text index)))
+      (setf index (modal-run-end text index big)))
+    (loop
+      (let ((start (position #\Space text :start (min index (length text)) :test #'char/=)))
+        (when start (return (values line start))))
+      (let ((next (modal-next-line line)))
+        (unless next (return (values line (length text))))
+        (setf line next text (modal-line-text line) index 0)
+        (when (string= text "") (return (values line 0)))))))
+
+(defun modal-word-end-from (line index big)
+  "The line and index where this word ends, or the next one if it ends here."
+  (loop
+    (let* ((text (modal-line-text line))
+           (start (position #\Space text :start (min (1+ index) (length text))
+                                         :test #'char/=)))
+      (when start (return (values line (1- (modal-run-end text start big)))))
+      (let ((next (modal-next-line line)))
+        (unless next (return (values line (length text))))
+        (setf line next index -1)))))
+
+(defun modal-word-back-from (line index big &optional end)
+  "The line and index where this word starts, or the one before if it starts here. With END,
+where the word before this one ends."
+  (let ((text (modal-line-text line)))
+    (when (and end (< index (length text)) (char/= #\Space (char text index)))
+      (setf index (1+ (modal-run-end text index big -1))))
+    (loop
+      (let ((last (position #\Space text :end (min index (length text)) :from-end t
+                                         :test #'char/=)))
+        (when last
+          (return (values line (if end last (1+ (modal-run-end text last big -1)))))))
+      (let ((previous (modal-previous-line line)))
+        (unless previous (return (values line 0)))
+        (setf line previous text (modal-line-text line) index (length text))
+        (when (string= text "") (return (values line 0)))))))
+
+(defun modal-repeat-word (function &rest arguments)
+  "Go on by words with FUNCTION, as many times as the count says."
+  (multiple-value-bind (line index) (modal-here)
+    (loop repeat (modal-count)
+          do (setf (values line index) (apply function line index arguments)))
+    (modal-line-place line index)))
+
+(defun modal-next-word (big)
+  "Where w goes. After y, stay in the line, so that yw takes no more than the last word."
+  (if *modal-operator*
+      (multiple-value-bind (line index) (modal-here)
+        (let ((from line))
+          (loop repeat (modal-count)
+                do (setf (values line index) (modal-word-forward-from line index big)))
+          (when (/= (modal-line-first line) (modal-line-first from))
+            (setf line from index (modal-line-length from))))
+        ;; One past the end is also a place, because y doesn't take the last one.
+        (if (< index (modal-line-length line))
+            (modal-line-place line index)
+            (destructuring-bind (row column) (modal-line-place line index)
+              (list row (1+ column)))))
+      (modal-repeat-word 'modal-word-forward-from big)))
+
+(define-modal-motion modal-word :exclusive "Go to the next word." (modal-next-word nil))
+(define-modal-motion modal-big-word :exclusive "Go to the next word between spaces."
+  (modal-next-word t))
+(define-modal-motion modal-word-end :inclusive "Go to the end of the word."
+  (modal-repeat-word 'modal-word-end-from nil))
+(define-modal-motion modal-big-word-end :inclusive "Go to the end of the word between spaces."
+  (modal-repeat-word 'modal-word-end-from t))
+(define-modal-motion modal-word-back :exclusive "Go back a word."
+  (modal-repeat-word 'modal-word-back-from nil))
+(define-modal-motion modal-big-word-back :exclusive "Go back a word between spaces."
+  (modal-repeat-word 'modal-word-back-from t))
+(define-modal-motion modal-word-end-back :inclusive "Go back to the end of a word."
+  (modal-repeat-word 'modal-word-back-from nil t))
+(define-modal-motion modal-big-word-end-back :inclusive
+    "Go back to the end of a word between spaces."
+  (modal-repeat-word 'modal-word-back-from t t))
+
+;;; Paragraphs, which are lines between empty ones
+
+(defun modal-paragraph (next)
+  "The empty line after this paragraph, going to other lines with NEXT."
+  (let ((line (modal-here)))
+    (loop repeat (modal-count)
+          do (loop with text-seen = nil
+                   for other = (funcall next line)
+                   while other
+                   do (setf line other)
+                      (if (string= "" (modal-line-text line))
+                          (when text-seen (return))
+                          (setf text-seen t))))
+    (if (and (eq next 'modal-next-line) (null (modal-next-line line)))
+        (modal-line-place line (modal-line-length line))
+        (modal-line-place line 0))))
+
+(define-modal-motion modal-paragraph-forward :exclusive "Go to the end of the paragraph."
+  (modal-paragraph 'modal-next-line))
+(define-modal-motion modal-paragraph-back :exclusive "Go to the start of the paragraph."
+  (modal-paragraph 'modal-previous-line))
+
+;;; Finding a character in the line
+
+(defvar *modal-last-find* nil "(character step before) of the last f, F, t or T.")
+
+(defun modal-find (character step before &optional again)
+  "Go to the next CHARACTER in the line, or the previous one if STEP is -1. BEFORE stops
+next to it. AGAIN doesn't find the one that BEFORE left us next to."
+  (modal-move (if (plusp step) :inclusive :exclusive)
+              (lambda ()
+                (multiple-value-bind (line index) (modal-here)
+                  (when (and again before) (incf index step))
+                  (loop repeat (modal-count)
+                        do (loop do (incf index step)
+                                 while (and (< -1 index (modal-line-length line))
+                                            (char/= character
+                                                    (char (modal-line-text line) index)))))
+                  (when (< -1 index (modal-line-length line))
+                    (modal-line-place line (if before (- index step) index)))))))
+
+(defmacro define-modal-find (name documentation step before)
+  `(progn
+     (defcommand ,name ()
+       ,documentation
+       (modal-read-character (lambda (character)
+                               (setf *modal-last-find* (list character ,step ,before))
+                               (modal-find character ,step ,before))))
+     (pushnew ',name *modal-motions*)))
+
+(define-modal-find modal-find-character
+    "Go to the next character you type, in this line." 1 nil)
+(define-modal-find modal-find-character-back "Go back to the character you type." -1 nil)
+(define-modal-find modal-until-character "Go up to the next character you type." 1 t)
+(define-modal-find modal-until-character-back "Go back until the character you type." -1 t)
+
+(defun modal-repeat-find (direction)
+  (if *modal-last-find*
+      (destructuring-bind (character step before) *modal-last-find*
+        (modal-find character (* direction step) before t))
+      (message "There's no f or t to repeat")))
+
+(defcommand modal-find-again () "Repeat the last f, F, t or T." (modal-repeat-find 1))
+(defcommand modal-find-again-back ()
+  "Repeat the last f, F, t or T the other way."
+  (modal-repeat-find -1))
+(pushnew 'modal-find-again *modal-motions*)
+(pushnew 'modal-find-again-back *modal-motions*)
+
+;;; Brackets
+
+(defparameter *modal-brackets* '((#\( . #\)) (#\[ . #\]) (#\{ . #\}) (#\< . #\>)))
+
+(defun modal-bracket (line index step open close)
+  "The place of the bracket that ends what INDEX is inside of. Going forward, CLOSE ends it,
+and OPEN starts another inside. Going back, it's the other way around."
+  (when (minusp step) (rotatef open close))
+  (let ((depth 0))
+    (modal-scan line index step
+                (lambda (character place)
+                  (cond ((char= character open) (incf depth) nil)
+                        ((char/= character close) nil)
+                        ((zerop depth) place)
+                        (t (decf depth) nil))))))
+
+(define-modal-motion modal-matching-bracket :inclusive "Go to the matching bracket."
+  (multiple-value-bind (line index) (modal-here)
+    (let* ((text (modal-line-text line))
+           (start (position-if (lambda (character) (find character "()[]{}")) text
+                               :start (min index (length text))))
+           (bracket (and start (char text start)))
+           (opens (assoc bracket *modal-brackets*))
+           (closes (rassoc bracket *modal-brackets*)))
+      (cond (opens (modal-bracket line (1+ start) 1 (car opens) (cdr opens)))
+            (closes
+             (if (zerop start)
+                 (let ((previous (modal-previous-line line)))
+                   (when previous
+                     (modal-bracket previous (1- (modal-line-length previous)) -1
+                                    (car closes) (cdr closes))))
+                 (modal-bracket line (1- start) -1 (car closes) (cdr closes))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Searching
+
+(defvar *modal-searches* '() "What you've searched for, newest first.")
+(defvar *modal-search* nil "(text step) of the last search.")
+
+(defun modal-search-in (text line start step)
+  "Where TEXT is in LINE: the first place from START on, or the last one before it if STEP
+is -1. A capital in TEXT makes the difference between small letters and capitals matter."
+  (let ((test (if (some #'upper-case-p text) #'char= #'char-equal))
+        (line (modal-line-text line)))
+    (if (plusp step)
+        (and (<= start (length line)) (search text line :start2 start :test test))
+        (search text line :from-end t :test test
+                          :end2 (max 0 (min (length line) (+ start (length text) -1)))))))
+
+(defun modal-search-from (text step)
+  "The place of the next TEXT after the point, or of the one before if STEP is -1. It goes
+on from the other end."
+  (multiple-value-bind (line index) (modal-here)
+    (let ((first-row (modal-line-first line)))
+      (loop with start = (if (plusp step) (1+ index) index)
+            with around = nil
+            do (let ((found (modal-search-in text line start step)))
+                 (when found
+                   (when around (message "Went on from the ~:[bottom~;top~]" (plusp step)))
+                   (return (modal-line-place line found))))
+               (when (and around (= first-row (modal-line-first line)))
+                 (return nil))
+               (setf line (if (plusp step) (modal-next-line line) (modal-previous-line line)))
+               (unless line
+                 (setf around t
+                       line (modal-line-at (if (plusp step) 0 (modal-last-row)))))
+               (setf start (if (plusp step) 0 (modal-line-length line)))))))
+
+(defun modal-search-again-by (direction)
+  (if *modal-search*
+      (destructuring-bind (text step) *modal-search*
+        (modal-move :exclusive
+                    (lambda ()
+                      (let ((from (modal-point)) (place nil))
+                        (loop repeat (modal-count)
+                              do (setf place (modal-search-from text (* direction step)))
+                              while place
+                              ;; The next one counts from there.
+                              do (setf (modal-place (modal-state)) place))
+                        (setf (modal-place (modal-state)) from)
+                        (unless place (message "~A isn't here" text))
+                        place))))
+      (message "There's no search to repeat")))
+
+(defun modal-ask-search (prompt step)
+  (let ((terminal *terminal*))
+    (ask prompt (lambda (text)
+                  (when (string/= text "") (setf *modal-search* (list text step)))
+                  (when (eq terminal *terminal*) (modal-search-again-by 1)))
+         :history '*modal-searches*)))
+
+(defcommand modal-search-forward () "Search down. Small letters also find capitals."
+  (modal-ask-search "/" 1))
+(defcommand modal-search-back () "Search up. Small letters also find capitals."
+  (modal-ask-search "?" -1))
+(defcommand modal-search-next () "Go to the next match." (modal-search-again-by 1))
+(defcommand modal-search-previous () "Go to the previous match." (modal-search-again-by -1))
+(pushnew 'modal-search-next *modal-motions*)
+(pushnew 'modal-search-previous *modal-motions*)
+
+(defun modal-search-word (step)
+  (let ((word (with-modal-text
+                (let ((region (modal-word-region nil nil)))
+                  (when region (modal-region-text region nil))))))
+    (cond ((or (null word) (string= "" (string-trim " " word)))
+           (message "There's no word here"))
+          (t (setf *modal-search* (list word step))
+             (modal-search-again-by 1)))))
+
+(defcommand modal-search-word-forward () "Search down for the word you're on."
+  (modal-search-word 1))
+(defcommand modal-search-word-back () "Search up for the word you're on."
+  (modal-search-word -1))
+
+;;; ---------------------------------------------------------------------------
+;;; Text objects, such as iw: they follow y, or v
+
+(defun modal-select-object (region line)
+  "Select REGION, or yank it after y. LINE is true to take whole lines."
+  (cond ((null region) (message "There's none here"))
+        (*modal-operator* (modal-yank-region region line))
+        (t (let ((state (modal-state)))
+             (setf (modal-mode state) (if line :visual-line :visual)
+                   (modal-anchor state) (first region)
+                   (modal-goal state) nil)
+             (modal-go (second region))))))
+
+(defmacro define-modal-object (name documentation line &body body)
+  "Define a command that selects what BODY returns: its first and last place, or NIL."
+  `(defcommand ,name () ,documentation
+     (with-modal-text (modal-select-object (progn ,@body) ,line))))
+
+(defun modal-word-region (around big)
+  "The word, or the space, that you're on. AROUND also takes the space after it, or before."
+  (multiple-value-bind (line index) (modal-here)
+    (let ((text (modal-line-text line)))
+      (when (< index (length text))
+        (let ((start (1+ (modal-run-end text index big -1)))
+              (end (modal-run-end text index big)))
+          (when around
+            (cond ((and (< end (length text)) (or (char= #\Space (char text index))
+                                                  (char= #\Space (char text end))))
+                   (setf end (modal-run-end text end big)))
+                  ((and (plusp start) (char= #\Space (char text (1- start))))
+                   (setf start (1+ (modal-run-end text (1- start) big -1))))))
+          (list (modal-line-place line start) (modal-line-place line (1- end))))))))
+
+(define-modal-object modal-inner-word "The word." nil (modal-word-region nil nil))
+(define-modal-object modal-a-word "The word and the space after it." nil
+  (modal-word-region t nil))
+(define-modal-object modal-inner-big-word "The word between spaces." nil
+  (modal-word-region nil t))
+(define-modal-object modal-a-big-word "The word between spaces, and the space after it." nil
+  (modal-word-region t t))
+
+(define-modal-object modal-inner-paragraph "The lines up to an empty one." t
+  (let ((first (modal-here)) (last (modal-here)))
+    (flet ((other (line next)
+             (let ((other (funcall next line)))
+               (and other (eq (string= "" (modal-line-text first))
+                              (string= "" (modal-line-text other)))
+                    other))))
+      (loop for line = (other first 'modal-previous-line) while line do (setf first line))
+      (loop for line = (other last 'modal-next-line) while line do (setf last line))
+      (list (modal-line-place first 0) (modal-line-place last (modal-line-length last))))))
+
+(defun modal-quoted-region (quote around)
+  "What's between two QUOTEs in this line, around the point or else after it."
+  (multiple-value-bind (line index) (modal-here)
+    (let ((text (modal-line-text line)))
+      (loop for start = (position quote text) then (position quote text :start (1+ end))
+            for end = (and start (position quote text :start (1+ start)))
+            while end
+            when (<= index end)
+              return (if around
+                         (list (modal-line-place line start) (modal-line-place line end))
+                         (when (> end (1+ start))
+                           (list (modal-line-place line (1+ start))
+                                 (modal-line-place line (1- end)))))))))
+
+(defun modal-bracket-region (open close around)
+  "What's between OPEN and CLOSE around the point, over several lines if need be."
+  (multiple-value-bind (line index) (modal-here)
+    (let* ((text (modal-line-text line))
+           (character (and (< index (length text)) (char text index)))
+           (start (if (eql character open)
+                      (modal-line-place line index)
+                      (modal-bracket line (if (eql character close)
+                                              (1- index)
+                                              (min index (1- (length text))))
+                                     -1 open close)))
+           (end (if (eql character close)
+                    (modal-line-place line index)
+                    (modal-bracket line (if (eql character open) (1+ index) index)
+                                   1 open close))))
+      (cond ((not (and start end)) nil)
+            (around (list start end))
+            (t (let ((first (modal-step start 1)) (last (modal-step end -1)))
+                 (unless (modal-before-p last first) (list first last))))))))
+
+(defun modal-step (place step)
+  "The place of the character after PLACE, or before if STEP is -1."
+  (let* ((line (modal-line-at (first place)))
+         (index (+ step (modal-line-index line place))))
+    (if (minusp index)
+        (let ((previous (modal-previous-line line)))
+          (if previous (modal-line-place previous (modal-line-length previous)) place))
+        (or (modal-scan line index step (lambda (character place)
+                                          (declare (ignore character))
+                                          place))
+            place))))
+
+(defmacro define-modal-pair (name what region)
+  "Define modal-inner-NAME and modal-a-NAME. REGION uses AROUND."
+  (flet ((command (control) (intern (format nil control name) :seance)))
+    `(progn
+       (define-modal-object ,(command "MODAL-INNER-~A") ,(format nil "What's in ~A." what) nil
+         (let ((around nil)) ,region))
+       (define-modal-object ,(command "MODAL-A-~A")
+           ,(format nil "What's in ~A, and the ~:*~A too." what) nil
+         (let ((around t)) ,region)))))
+
+(define-modal-pair double-quotes "double quotes" (modal-quoted-region #\" around))
+(define-modal-pair single-quotes "single quotes" (modal-quoted-region #\' around))
+(define-modal-pair backquotes "backquotes" (modal-quoted-region #\` around))
+(define-modal-pair parentheses "parentheses" (modal-bracket-region #\( #\) around))
+(define-modal-pair brackets "square brackets" (modal-bracket-region #\[ #\] around))
+(define-modal-pair braces "braces" (modal-bracket-region #\{ #\} around))
+(define-modal-pair angles "angle brackets" (modal-bracket-region #\< #\> around))
+
+;;; ---------------------------------------------------------------------------
+;;; Registers: a to z, 0 for the last thing yanked without a name, + and * for the
+;;; clipboard. A capital adds to what's in the register.
+
+(defvar *modal-registers* (make-hash-table) "Register name, a character, to text.")
+
+(defun modal-register-text (name)
+  "What's in register NAME. NIL is the one that y and p use if you don't name any."
+  (cond ((or (member name '(#\+ #\*)) (and (null name) *modal-clipboard*)) (clipboard-text))
+        ((null name) (gethash #\" *modal-registers* ""))
+        (t (gethash (char-downcase name) *modal-registers* ""))))
+
+(defun modal-set-register (name text)
+  (when (and name (upper-case-p name))
+    (setf name (char-downcase name)
+          text (modal-joined (gethash name *modal-registers* "") text)))
+  (cond ((member name '(#\+ #\*)) (setf (clipboard-text) text))
+        (name (setf (gethash name *modal-registers*) text))
+        (t (setf (gethash #\0 *modal-registers*) text)
+           (when *modal-clipboard* (setf (clipboard-text) text))))
+  (setf (gethash #\" *modal-registers*) text))
+
+(defun modal-joined (old new)
+  "OLD and NEW together, with whole lines on lines of their own."
+  (flet ((lines-p (text) (and (string/= text "")
+                              (char= #\Newline (char text (1- (length text)))))))
+    (if (and (lines-p new) (string/= old "") (not (lines-p old)))
+        (format nil "~A~%~A" old new)
+        (concatenate 'string old new))))
+
+(defun modal-region-text (region line)
+  "The text in REGION. With LINE, whole lines, each with its newline."
+  (destructuring-bind (start end) region
+    (with-output-to-string (out)
+      (loop for text-line = (modal-line-at (first start)) then (modal-next-line text-line)
+            while (and text-line (<= (modal-line-first text-line) (first end)))
+            for more = (> (first end) (modal-line-last text-line))
+            do (let* ((text (modal-line-text text-line))
+                      (places (modal-line-places text-line))
+                      (from (if line 0 (modal-line-index text-line start)))
+                      (to (if (or line more)
+                              (length text)
+                              (or (position-if (lambda (place) (modal-before-p end place))
+                                               places)
+                                  (length text)))))
+                 (write-string text out :start from :end (max from to))
+                 (when (or line more) (terpri out)))))))
+
+(defun modal-yank-region (region line)
+  "Put the text in REGION in the register that was named, and go to its start."
+  (let* ((name *modal-register*)
+         (text (with-modal-text (modal-region-text region line)))
+         (lines (count #\Newline text)))
+    (modal-set-register name text)
+    (modal-forget)
+    (setf (modal-mode (modal-state)) :normal
+          (modal-anchor (modal-state)) nil)
+    (with-modal-text
+      ;; Yanking lines stays in the column, like vim's yy.
+      (modal-go (if line
+                    (list (min (first (first region)) (first (modal-point)))
+                          (second (modal-point)))
+                    (first region))))
+    (message "Yanked ~:[~D character~:P~;~*~D line~:P~]~@[ into ~A~]"
+             line (length text) lines name)))
+
+(defcommand modal-register ()
+  "Use the register you name next, for the yank or paste after it."
+  (modal-read-character (lambda (character)
+                          (cond ((or (alphanumericp character) (find character "+*\""))
+                                 (setf *modal-register*
+                                       (unless (char= character #\") character)
+                                       *modal-unfinished* t))
+                                (t (message "~A isn't a register" character))))))
+
+(defcommand modal-yank ()
+  "Yank the selection, or what the motion after this goes over."
+  (if (modal-visual-p)
+      (modal-yank-region (modal-region (modal-state))
+                         (eq :visual-line (modal-mode (modal-state))))
+      (setf *modal-operator* t
+            *modal-operator-count* (shiftf *modal-count* nil)
+            *modal-unfinished* t)))
+
+(defcommand modal-yank-lines ()
+  "Yank whole lines: this one, or as many as the number before it says."
+  (with-modal-text
+    (if (modal-visual-p)
+        (modal-yank-region (modal-region (modal-state)) t)
+        (let* ((line (modal-here)) (last line))
+          (loop repeat (1- (modal-count))
+                do (setf last (or (modal-next-line last) last)))
+          (modal-yank-region (list (list (first (modal-point)) 0)
+                                   (list (modal-line-last last) 0))
+                             t)))))
+
+(defcommand modal-paste ()
+  "Paste a register into the shell. The last newline stays out, so it doesn't run by itself."
+  (let ((text (string-right-trim '(#\Newline) (modal-register-text *modal-register*)))
+        (count (modal-count)))
+    (cond ((null (terminal-shell *terminal*))
+           (message "This buffer has no shell to paste into"))
+          ((string= text "") (message "There's nothing to paste"))
+          (t (modal-leave-visual)
+             (modal-wake-shell "a")
+             (loop repeat count
+                   do (send-bytes (vt:paste-encode
+                                   (sb-ext:string-to-octets text :external-format :utf-8)
+                                   :bracketed (terminal-mode-p 2004))))
+             (scroll-view-to-bottom)))))
+
+(defcommand modal-show-registers ()
+  "Show what's in the registers."
+  (show-help (format nil "Registers~2%~:{  ~A  ~A~%~}"
+                     (sort (loop for name being the hash-keys of *modal-registers*
+                                   using (hash-value text)
+                                 collect (list name (substitute #\Space #\Newline text)))
+                           #'char< :key #'first))))
+
+;;; ---------------------------------------------------------------------------
+;;; Going from mode to mode
+
+(defun modal-leave-visual ()
+  (let ((state (modal-state)))
+    (setf (modal-anchor state) nil (modal-region state) nil)
+    (when (modal-visual-p) (setf (modal-mode state) :normal))))
+
+(defcommand modal-normal ()
+  "Go to normal mode, where vim's keys move, select and yank."
+  (modal-leave-visual)
+  (modal-forget)
+  (when (modal-insert-p)
+    (setf (modal-full-screen (modal-state)) (full-screen-program-p)
+          (modal-shell-waits (modal-state)) nil))
+  (setf (modal-mode (modal-state)) :normal)
+  (clear-message))                      ; the bottom bar says the mode
+
+(defun modal-start-typing ()
+  (modal-leave-visual)
+  (let ((state (modal-state)))
+    (setf (modal-mode state) :insert))
+  (modal-forget-place)
+  (clear-message)
+  (scroll-view-to-bottom))
+
+;;; A shell with vi keys has a command mode of its own. If Escape took it there on the way to
+;;; ours, then on the way back it needs one of its own keys, or it takes text for commands.
+
+(defun modal-wake-shell (key)
+  "Send KEY, such as \"i\", if we left the shell in its command mode."
+  (when (shiftf (modal-shell-waits (modal-state)) nil)
+    (send-bytes (sb-ext:string-to-octets key))))
+
+(defun modal-shell-files ()
+  "The files in which your shell is told which keys to use."
+  (let ((shell (file-namestring (or *shell* ""))))
+    (remove-if-not #'probe-file
+                   (mapcar #'user-file
+                           (cond ((search "zsh" shell) '(".zshenv" ".zprofile" ".zshrc"))
+                                 ((search "fish" shell) '(".config/fish/config.fish"))
+                                 (t '(".inputrc" ".bash_profile" ".bashrc" ".profile")))))))
+
+(defun modal-guess-shell-keys ()
+  "What the last line about it in the shell's configuration says: :VI or :EMACS."
+  (let ((keys (if (and (search "zsh" (or *shell* ""))
+                       ;; Without such a line, zsh goes by these.
+                       (some (lambda (name) (search "vi" (or (sb-posix:getenv name) "")))
+                             '("VISUAL" "EDITOR")))
+                  :vi
+                  :emacs)))
+    (dolist (file (modal-shell-files) keys)
+      (dolist (line (ignore-errors (uiop:read-file-lines file)))
+        (let ((line (string-left-trim " " line)))
+          (flet ((says (&rest texts) (some (lambda (text) (search text line)) texts)))
+            (cond ((eql 0 (search "#" line)))
+                  ((says "bindkey -v" "set -o vi" "editing-mode vi" "fish_vi_key_bindings"
+                         "zsh-vi-mode")
+                   (setf keys :vi))
+                  ((says "bindkey -e" "set -o emacs" "editing-mode emacs"
+                         "fish_default_key_bindings")
+                   (setf keys :emacs)))))))))
+
+(defvar *modal-guessed-keys* nil "What MODAL-GUESS-SHELL-KEYS said.")
+
+(defun modal-shell-keys ()
+  (if (eq *modal-shell-keys* :guess)
+      (or *modal-guessed-keys* (setf *modal-guessed-keys* (modal-guess-shell-keys)))
+      *modal-shell-keys*))
+
+(defun modal-line-editor-p ()
+  "Whether arrow keys would move the cursor in what's being typed at a prompt."
+  (and (terminal-shell *terminal*) (not (full-screen-program-p))))
+
+(defun modal-steps-to-point (extra)
+  "How many characters the shell's cursor has to move to be EXTRA after the point. That's 0
+if the point isn't in the line being typed."
+  (with-modal-text
+    (let ((from (modal-cursor)) (to (modal-place (modal-state))))
+      (if (and from to (= (modal-line-first (modal-line-at (first from)))
+                          (modal-line-first (modal-line-at (first to)))))
+          (destructuring-bind (start end) (modal-order from to)
+            (let ((steps (loop for row from (first start) to (first end)
+                               sum (count-if #'identity (modal-row row)
+                                             :start (if (= row (first start)) (second start) 0)
+                                             :end (when (= row (first end)) (second end))))))
+              ;; At the cursor there's no character yet to go after.
+              (cond ((equal from to) 0)
+                    ((equal start to) (- extra steps))
+                    (t (+ steps extra)))))
+          0))))
+
+(defun modal-insert-at-point (extra)
+  (let ((steps (if (modal-line-editor-p) (modal-steps-to-point extra) 0)))
+    (modal-start-typing)
+    ;; First, because in its command mode a shell can't go past the last character. Escape
+    ;; took its cursor back by one, which a undoes.
+    (when (modal-shell-waits (modal-state))
+      (modal-wake-shell "a")
+      (unless (zerop steps) (decf steps)))
+    (loop repeat (abs steps)
+          do (if (plusp steps)
+                 (send-key "<right>" :code 79)
+                 (send-key "<left>" :code 80)))))
+
+(defcommand modal-insert ()
+  "Go back to typing. In the line you're typing, the cursor goes to where you are."
+  (modal-insert-at-point 0))
+
+(defcommand modal-append ()
+  "Go back to typing, after the character you're on if it's in the line you're typing."
+  (modal-insert-at-point 1))
+
+(defun modal-line-edge (vi control)
+  "Go to an end of the line being typed: with the key VI if the shell has vi keys, and
+otherwise with a CONTROL character."
+  (when (modal-line-editor-p)
+    (cond ((or (not (eq :vi (modal-shell-keys))) (modal-program-runs-p))
+           (send-bytes (vector control)))
+          ((modal-shell-waits (modal-state)) (modal-wake-shell vi))
+          (t (send-bytes (sb-ext:string-to-octets (format nil "~C~A" #\Escape vi)))))))
+
+(defun modal-program-runs-p ()
+  (let ((shell (terminal-shell *terminal*)))
+    (and shell (shell-busy-p shell))))
+
+(defcommand modal-insert-at-start ()
+  "Go to the start of the line you're typing, and type there."
+  (modal-start-typing)
+  (modal-line-edge "I" 1))
+
+(defcommand modal-append-at-end ()
+  "Go to the end of the line you're typing, and type there."
+  (modal-start-typing)
+  (modal-line-edge "A" 5))
+
+(defcommand modal-return ()
+  "Send Return, to run what you've pasted, and stay in normal mode."
+  (modal-leave-visual)
+  (setf (modal-shell-waits (modal-state)) nil) ; the next prompt starts out for typing
+  (send-key "RET" :code 40))
+
+(defun modal-start-visual (mode)
+  (let ((state (modal-state)))
+    (cond ((eq mode (modal-mode state)) (modal-leave-visual))
+          (t (setf (terminal-selection *terminal*) nil) ; the mouse's
+             (with-modal-text
+               (unless (modal-visual-p)
+                 (setf (modal-anchor state) (modal-clamp (modal-point))))
+               (setf (modal-mode state) mode)
+               (modal-go (modal-point)))))
+    (clear-message)))
+
+(defcommand modal-visual () "Select characters." (modal-start-visual :visual))
+(defcommand modal-visual-lines () "Select whole lines." (modal-start-visual :visual-line))
+
+(defcommand modal-other-end ()
+  "Go to the other end of the selection."
+  (let* ((state (modal-state)) (place (modal-anchor state)))
+    (with-modal-text
+      (setf (modal-anchor state) (modal-point) (modal-goal state) nil)
+      (modal-go place))))
+
+(defcommand modal-digit ()
+  "Say how many times to do the next command."
+  (setf *modal-count* (min 99999 (+ (* 10 (or *modal-count* 0)) (parse-integer *this-key*)))
+        *modal-unfinished* t))
+
+(defcommand modal-zero ()
+  "Go to the start of the line, or put a 0 after the number you're typing."
+  (if *modal-count* (modal-digit) (modal-line-beginning)))
+(pushnew 'modal-digit *modal-motions*)
+(pushnew 'modal-zero *modal-motions*)
+
+;;; ---------------------------------------------------------------------------
+;;; Keys. HANDLE-KEY looks in *PENDING-KEYMAP* before *GLOBAL-MAP*, so one of these maps
+;;; goes there for as long as it takes to handle a key. That way sequences, help about
+;;; keys and which-key work the same as for other keys.
+
+(defvar *modal-normal-map* (make-keymap) "Keys in normal mode.")
+(defvar *modal-visual-map* (make-keymap)
+  "Keys while something is selected. Others do what they do in normal mode.")
+(defvar *modal-operator-map* (make-keymap) "Keys after y, besides motions.")
+
+(defun modal-map-for (key)
+  "The keymap that says what KEY does now, or NIL."
+  (find-if (lambda (map) (lookup-key map key))
+           (list* (cond (*modal-operator* *modal-operator-map*)
+                        ((modal-visual-p) *modal-visual-map*)
+                        (t *modal-normal-map*))
+                  (list *modal-normal-map*))))
+
+(defun modal-escape-p ()
+  "Whether Escape goes to normal mode now, and not to the program."
+  (and *modal-escape*
+       (null (lookup-key *global-map* "ESC"))
+       (or (null (terminal-shell *terminal*))
+           (if (modal-program-runs-p)
+               (and (eq *modal-escape* :always) (not (full-screen-program-p)))
+               (or (not (eq :vi (modal-shell-keys))) (eq *modal-escaped* *terminal*))))))
+
+(defun modal-typed-key (original key arguments)
+  "What a key does while you type as always."
+  (cond ((and (string= key "ESC") (not *pending-keymap*) (not *read-key-function*))
+         (cond ((modal-escape-p)
+                (let ((waits (eq *modal-escaped* *terminal*)))
+                  (setf *modal-escaped* nil)
+                  (call-command 'modal-normal)
+                  (setf (modal-shell-waits (modal-state)) waits)))
+               (t (setf *modal-escaped* (unless (modal-program-runs-p) *terminal*))
+                  (apply original key arguments))))
+        (t (setf *modal-escaped* nil)
+           (apply original key arguments))))
+
+(defun modal-handle-key (original key &rest arguments &key text modifiers &allow-other-keys)
+  "Goes around HANDLE-KEY, the ORIGINAL."
+  (cond ((or *minibuffer* *help*) (apply original key arguments))
+        ((modal-insert-p)
+         (modal-typed-key original key arguments))
+        (t (setf *last-activity* (now) *modal-unfinished* nil)
+           (let ((chord (intersection modifiers '(:control :meta :super))))
+             (if *modal-reader*
+                 (let ((reader (shiftf *modal-reader* nil)))
+                   (when (and text (not chord))
+                     (reporting-errors ("Modal") (funcall reader (char text 0)))))
+                 (modal-run-key original key arguments chord)))
+           (unless *modal-unfinished* (modal-forget)))))
+
+(defun modal-run-key (original key arguments chord)
+  "Do what KEY does in normal or visual mode."
+  (let* ((map (or *pending-keymap* (modal-map-for key)))
+         (binding (and map (lookup-key map key))))
+    (cond ((and map *modal-operator* binding (not (hash-table-p binding))
+                (not (member binding *modal-motions*))
+                (not (where-is binding *modal-operator-map*)))
+           ;; It can't follow y, so neither happens.
+           (setf *pending-keymap* nil *pending-keys* ""))
+          (map (setf *pending-keymap* map)
+               (apply original key arguments)
+               (when *pending-keymap* (setf *modal-unfinished* t)))
+          ;; Ctrl-C and the like still reach the program.
+          ((or chord *read-key-function* (lookup-key *global-map* key))
+           (unless (or *read-key-function* (lookup-key *global-map* key))
+             (setf (modal-shell-waits (modal-state)) nil)) ; Ctrl-C starts a new prompt
+           (apply original key arguments))
+          (t (message "~A isn't bound in normal mode. i goes back to typing" key)))))
+
+(advise 'handle-key 'modal
+        (lambda (original &rest arguments) (apply 'modal-handle-key original arguments)))
+
+(defcommand modal-help ()
+  "List the keys of normal and visual mode."
+  (flet ((lines (map)
+           (mapcar (lambda (binding) (indent (binding-line binding)))
+                   (loop for (keys . command) in (keymap-bindings map)
+                         unless (eql 0 (search "SPC " keys)) collect (cons keys command)))))
+    (show-help (format nil "Normal mode~2%~{~A~%~}~2%While selecting~2%~{~A~%~}~2%~
+                            After y~2%~{~A~%~}"
+                       (lines *modal-normal-map*) (lines *modal-visual-map*)
+                       (lines *modal-operator-map*)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Fitting in with the rest of Seance
+
+(defun modal-active-p () (not (modal-insert-p)))
+
+(defun modal-after-output (bytes)
+  "On *OUTPUT-HOOK*: once you've moved, new output doesn't push you out of view. When a
+program such as vim takes the whole screen, or gives it back, its keys are yours to type."
+  (declare (ignore bytes))
+  (when (modal-active-p)
+    (cond ((eq (modal-full-screen (modal-state)) (full-screen-program-p))
+           (modal-follow-mark)
+           (modal-follow-point))
+          (t (setf (modal-shell-waits (modal-state)) nil)
+             (modal-start-typing)))))
+
+(add-hook *output-hook* 'modal-after-output)
+
+(defun modal-close (terminal)
+  "On *CLOSE-HOOK*."
+  (let ((*terminal* terminal))
+    (setf (modal-place (modal-state)) nil)
+    (modal-set-mark)
+    (remhash terminal *modal-states*)))
+
+(add-hook *close-hook* 'modal-close)
+
+(defun modal-scroll-view (original rows)
+  (cond ((modal-active-p)
+         (setf (modal-place (modal-state)) (modal-point))
+         (funcall original rows)
+         (modal-follow-view))
+        (t (funcall original rows))))
+
+(advise 'scroll-view 'modal
+        (lambda (original &rest arguments) (apply 'modal-scroll-view original arguments)))
+
+(defun modal-scroll-view-to-bottom (original)
+  (when (modal-visual-p)
+    (setf (modal-place (modal-state)) (modal-point)))
+  (funcall original)
+  (cond ((modal-visual-p) (modal-follow-view))
+        ;; Something was sent to the shell, so go where its cursor goes.
+        (t (modal-forget-place))))
+
+(advise 'scroll-view-to-bottom 'modal
+        (lambda (original) (funcall 'modal-scroll-view-to-bottom original)))
+
+(defun modal-resize-terminal (original &rest arguments)
+  "Text goes to other rows when the width changes. The mark goes with it."
+  (apply original arguments)
+  (modal-leave-visual)
+  (when (modal-place (modal-state))
+    (setf (modal-place (modal-state)) (modal-mark-place))
+    (modal-follow-point)))
+
+(advise 'resize-terminal 'modal
+        (lambda (original &rest arguments) (apply 'modal-resize-terminal original arguments)))
+
+(defun modal-selected-text (original)
+  "So that Cmd-C copies what's selected here too."
+  (let ((region (modal-region (modal-state))))
+    (if (and region (modal-visual-p))
+        (with-modal-text
+          (modal-region-text region (eq :visual-line (modal-mode (modal-state)))))
+        (funcall original))))
+
+(advise 'selected-text 'modal (lambda (original) (funcall 'modal-selected-text original)))
+
+(defun modal-region-in-view (offset)
+  "The selection as TERMINAL-SELECTION has it: only the part in view, in rows of the view."
+  (let ((region (modal-region (modal-state)))
+        (last (1- (terminal-lines *terminal*))))
+    (when region
+      (destructuring-bind ((first-row first-column) (last-row last-column)) region
+        (decf first-row offset)
+        (decf last-row offset)
+        (when (and (<= first-row last) (<= 0 last-row))
+          (list (if (minusp first-row) (list 0 0) (list first-row first-column))
+                (if (> last-row last)
+                    (list last (1- (terminal-columns *terminal*)))
+                    (list last-row last-column))))))))
+
+(defun modal-draw-pane (original)
+  "Draw the pane with the cursor where you are, and an outline where the shell's is."
+  (let ((place (modal-place (modal-state)))
+        (cursor (terminal-cursor *terminal*))
+        (selection (terminal-selection *terminal*))
+        (offset (modal-view)))
+    (if (modal-insert-p)
+        (funcall original)
+        (unwind-protect
+             (progn
+               (when place
+                 (setf (terminal-cursor *terminal*)
+                       (list (second place) (- (first place) offset))))
+               (when (modal-visual-p)
+                 (setf (terminal-selection *terminal*) (modal-region-in-view offset)))
+               (let ((*cursor-color* (if (and (modal-visual-p)
+                                              (equal *cursor-color* *selection-color*))
+                                         ;; Some themes have one color for both.
+                                         (mix *cursor-color* *background* 0.4)
+                                         *cursor-color*)))
+                 (funcall original))
+               (when (and cursor (not (equal cursor (terminal-cursor *terminal*))))
+                 (draw-outline (column-x (first cursor)) (row-y (second cursor))
+                               *cell-width* *cell-height* *cursor-color*)))
+          (setf (terminal-cursor *terminal*) cursor
+                (terminal-selection *terminal*) selection)))))
+
+(advise 'draw-pane 'modal (lambda (original) (funcall 'modal-draw-pane original)))
+
+(defun modal-typed-so-far ()
+  "The start of a command that isn't complete, such as \"a3y."
+  (format nil "~@[\"~A~]~@[~D~]~:[~;y~]~@[~D~]" *modal-register* *modal-operator-count*
+          *modal-operator* *modal-count*))
+
+(defun modal-mode-line (original)
+  "Put the mode in front of the mode line, except while you type as always."
+  (if (modal-insert-p)
+      (funcall original)
+      (format nil "~A  ~@[~A  ~]~A"
+              (substitute #\Space #\- (string (modal-mode (modal-state))))
+              (let ((typed (modal-typed-so-far))) (when (string/= typed "") typed))
+              (funcall original))))
+
+(advise 'mode-line 'modal (lambda (original) (funcall 'modal-mode-line original)))
+
+;;; ---------------------------------------------------------------------------
+;;; The keys. Space and Ctrl-W share Seance's own keymaps, so what you add to
+;;; *LEADER-MAP* is also after Space.
+
+(define-keys *modal-normal-map*
+  "SPC" *leader-map*
+  "ESC" 'modal-normal
+  "i" 'modal-insert
+  "a" 'modal-append
+  "I" 'modal-insert-at-start
+  "A" 'modal-append-at-end
+  "v" 'modal-visual
+  "V" 'modal-visual-lines
+  "y" 'modal-yank
+  "Y" 'modal-yank-lines
+  "p" 'modal-paste
+  "P" 'modal-paste
+  "\"" 'modal-register
+  "RET" 'modal-return
+  ":" 'execute-command)
+
+(define-keys *modal-normal-map*
+  "h" 'modal-left
+  "j" 'modal-down
+  "k" 'modal-up
+  "l" 'modal-right
+  "<left>" 'modal-left
+  "<down>" 'modal-down
+  "<up>" 'modal-up
+  "<right>" 'modal-right
+  "DEL" 'modal-left
+  "0" 'modal-zero
+  "^" 'modal-line-text-start
+  "$" 'modal-line-end
+  "<home>" 'modal-line-beginning
+  "<end>" 'modal-line-end
+  "w" 'modal-word
+  "W" 'modal-big-word
+  "e" 'modal-word-end
+  "E" 'modal-big-word-end
+  "b" 'modal-word-back
+  "B" 'modal-big-word-back
+  "{" 'modal-paragraph-back
+  "}" 'modal-paragraph-forward
+  "%" 'modal-matching-bracket
+  "f" 'modal-find-character
+  "F" 'modal-find-character-back
+  "t" 'modal-until-character
+  "T" 'modal-until-character-back
+  ";" 'modal-find-again
+  "," 'modal-find-again-back)
+
+(define-keys *modal-normal-map*
+  "/" 'modal-search-forward
+  "?" 'modal-search-back
+  "n" 'modal-search-next
+  "N" 'modal-search-previous
+  "*" 'modal-search-word-forward
+  "#" 'modal-search-word-back)
+
+(define-keys *modal-normal-map*
+  "G" 'modal-last-line
+  "H" 'modal-view-top
+  "M" 'modal-view-middle
+  "L" 'modal-view-bottom
+  "C-d" 'modal-half-screen-down
+  "C-u" 'modal-half-screen-up
+  "C-f" 'modal-screen-down
+  "C-b" 'modal-screen-up
+  "<next>" 'modal-screen-down
+  "<prior>" 'modal-screen-up
+  "C-e" 'modal-scroll-line-down
+  "C-y" 'modal-scroll-line-up)
+
+(define-prefix *modal-normal-map* "g" "Go")
+(define-keys *modal-normal-map*
+  "g g" 'modal-first-line
+  "g e" 'modal-word-end-back
+  "g E" 'modal-big-word-end-back
+  "g t" 'next-tab
+  "g T" 'previous-tab
+  "g ?" 'modal-help)
+
+(define-prefix *modal-normal-map* "z" "Scroll")
+(define-keys *modal-normal-map*
+  "z t" 'modal-point-to-top
+  "z z" 'modal-point-to-middle
+  "z b" 'modal-point-to-bottom)
+
+(when (hash-table-p (key-binding *leader-map* "w"))
+  (define-key *modal-normal-map* "C-w" (key-binding *leader-map* "w")))
+
+(loop for digit from 1 to 9
+      do (define-key *modal-normal-map* (princ-to-string digit) 'modal-digit))
+
+(define-key *modal-visual-map* "o" 'modal-other-end)
+(define-key *modal-operator-map* "y" 'modal-yank-lines)
+
+(dolist (map (list *modal-visual-map* *modal-operator-map*))
+  (define-prefix map "i" "Inside")
+  (define-prefix map "a" "Around")
+  (loop for (keys inner around)
+          in '(("w" modal-inner-word modal-a-word)
+               ("W" modal-inner-big-word modal-a-big-word)
+               ("p" modal-inner-paragraph modal-inner-paragraph)
+               ("\"" modal-inner-double-quotes modal-a-double-quotes)
+               ("'" modal-inner-single-quotes modal-a-single-quotes)
+               ("`" modal-inner-backquotes modal-a-backquotes)
+               ("(" modal-inner-parentheses modal-a-parentheses)
+               (")" modal-inner-parentheses modal-a-parentheses)
+               ("b" modal-inner-parentheses modal-a-parentheses)
+               ("[" modal-inner-brackets modal-a-brackets)
+               ("]" modal-inner-brackets modal-a-brackets)
+               ("{" modal-inner-braces modal-a-braces)
+               ("}" modal-inner-braces modal-a-braces)
+               ("B" modal-inner-braces modal-a-braces)
+               ("<" modal-inner-angles modal-a-angles)
+               (">" modal-inner-angles modal-a-angles))
+        do (define-key map (format nil "i ~A" keys) inner)
+           (define-key map (format nil "a ~A" keys) around)))
+
+;; Typing as always, the leader key and then Escape goes to normal mode, whatever is running.
+(define-key *leader-map* "ESC" 'modal-normal)

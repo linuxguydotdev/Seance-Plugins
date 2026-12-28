@@ -7,10 +7,61 @@ and load them by name in `init.lisp`.
 | Plugin | Does |
 |---|---|
 | `which-key.lisp` | After the first key of a sequence such as Cmd-J, shows the keys that can follow |
+| `modal.lisp` | Vim's modes: Escape, then vim's keys to move, select and yank, with Space as the leader key |
 | `ghostty-themes/` | Builds a plugin with every theme Ghostty has, about 1,300, and updates it |
 
 `which-key.lisp` needs a Seance that has `define-prefix`, from 28 December 2026 or later. That's
 also how you say what a group of keys is for, which it shows next to the key.
+
+## modal
+
+You type as always until you press Escape at the prompt. Then you're in normal mode: vim's keys
+move over the screen and the scrollback, and Space is the leader key. `i` goes back to typing.
+The bottom bar says which mode you're in, and each buffer has its own.
+
+```lisp
+(use-plugin :modal)
+```
+
+| Keys | Do |
+|---|---|
+| `h j k l`, `w b e ge`, `W B E gE`, `0 ^ $`, `{ }`, `%` | Move. A number before them repeats. |
+| `gg G`, `H M L`, `Ctrl-D Ctrl-U Ctrl-F Ctrl-B`, `Ctrl-E Ctrl-Y`, `zt zz zb` | Go further, and scroll |
+| `f F t T ; ,` | Find a character in the line |
+| `/ ? n N * #` | Search, also in the scrollback |
+| `v V`, `o` | Select characters or lines, go to the selection's other end |
+| `y` and a motion, `yy`, `Y` | Yank |
+| `iw aw iW aW ip`, `i` or `a` and a quote or bracket | What to yank or select |
+| `p` | Paste into the shell, without running it. Return runs it. |
+| `"a` to `"z`, `"A` to `"Z`, `"0`, `"+` | Name a register, add to it, the last yank, the clipboard |
+| `i a I A` | Type again. In the line you're typing, the cursor goes where you were. |
+| Space, `:`, `Ctrl-W`, `gt gT` | The leader key, a command by name, panes, tabs |
+| `g?` | List all of these |
+
+There's no deleting or changing, because what's on screen belongs to the program that wrote it.
+
+Programs keep their own Escape. While vim or anything else runs in the shell, Escape goes to
+it, and so does every other key. To move over the screen even then, press the leader key and
+then Escape: Option-Space, Escape. When vim opens or closes, you're back to typing.
+
+If your shell has vi keys (`bindkey -v`, `set -o vi`), the first Escape is the shell's, so you
+edit the line as you're used to. A second one right after it goes to normal mode. The plugin
+looks in the shell's configuration to see which keys it has. If it's wrong, say so:
+
+```lisp
+(setf *modal-shell-keys* :vi)           ; or :emacs
+(setf *modal-escape* nil)               ; Escape is never ours, only Option-Space, Escape
+(setf *modal-clipboard* nil)            ; y and p leave the clipboard alone, except with "+
+(setf *modal-word-characters* "_-./~")  ; w takes in whole file names
+```
+
+The keys are in `*modal-normal-map*`, `*modal-visual-map*` and `*modal-operator-map*`, for
+`define-key`. What you add to `*leader-map*` is after Space too. To check a change to the
+plugin, run its tests with Seance's source:
+
+```sh
+sbcl --load path/to/Seance/load.lisp --load tests/modal.lisp
+```
 
 ## ghostty-themes
 
