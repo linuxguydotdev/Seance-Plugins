@@ -9,7 +9,8 @@ and load them by name in `init.lisp`.
 | `which-key.lisp` | After the first key of a sequence such as Cmd-J, shows the keys that can follow |
 | `ghostty-themes/` | Builds a plugin with every theme Ghostty has, about 1,300, and updates it |
 
-`which-key.lisp` needs a Seance that has `define-window-variable`, from 28 December 2026 or later.
+`which-key.lisp` needs a Seance that has `define-prefix`, from 28 December 2026 or later. That's
+also how you say what a group of keys is for, which it shows next to the key.
 
 ## ghostty-themes
 
