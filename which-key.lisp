@@ -8,11 +8,7 @@
 (define-window-variable *which-key-since* 0 "When that keymap became pending.")
 
 (defun which-key-line (key binding)
-  (if (hash-table-p binding)
-      (format nil "~10A ~24A ~@[~A~]" key (format nil "+~D more" (hash-table-count binding))
-              (keymap-description binding))
-      (format nil "~10A ~24A ~A" key (string-downcase binding)
-              (command-summary binding))))
+  (format nil "~10A ~A" key (binding-text binding)))
 
 (defun which-key-lines (keymap)
   (sort (loop for key being the hash-keys of keymap using (hash-value binding)
