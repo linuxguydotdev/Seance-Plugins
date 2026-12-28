@@ -4,8 +4,8 @@
 (in-package :seance)
 
 (defvar *which-key-delay* 0.4 "Seconds to wait before showing the keys.")
-(defvar *which-key-map* nil "The pending keymap on the last frame.")
-(defvar *which-key-since* 0 "When that keymap became pending.")
+(define-window-variable *which-key-map* nil "The pending keymap on the last frame.")
+(define-window-variable *which-key-since* 0 "When that keymap became pending.")
 
 (defun which-key-line (key binding)
   (if (hash-table-p binding)

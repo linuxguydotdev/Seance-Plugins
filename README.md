@@ -9,6 +9,8 @@ and load them by name in `init.lisp`.
 | `which-key.lisp` | After the first key of a sequence such as Cmd-J, shows the keys that can follow |
 | `ghostty-themes/` | Builds a plugin with every theme Ghostty has, about 1,300, and updates it |
 
+`which-key.lisp` needs a Seance that has `define-window-variable`, from 28 December 2026 or later.
+
 ## ghostty-themes
 
 The themes aren't in this repo. Build the plugin first, which takes a few seconds and
