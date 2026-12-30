@@ -17,7 +17,8 @@
 (defparameter *theme-address* "https://deps.files.ghostty.org/ghostty-themes-"
   "How the address of the themes starts in that file.")
 
-(defparameter *output* (merge-pathnames "themes.lisp" *load-truename*))
+(defparameter *output* (merge-pathnames "themes.lisp" *load-truename*)
+  "The file this writes, next to this one. The plugin loads it.")
 
 (defparameter *keys*
   '(("background" . :background) ("foreground" . :foreground)
@@ -53,9 +54,12 @@
       (end-word))
     (format nil "~{~A~^-~}" (reverse words))))
 
-(defun trim (text) (string-trim " '\"" text))
+(defun trim (text)
+  "TEXT without spaces and quotes at both ends."
+  (string-trim " '\"" text))
 
 (defun hex-color-p (text)
+  "Whether TEXT is a color written like \"#ff8800\"."
   (and (= 7 (length text)) (char= #\# (char text 0))
        (every (lambda (character) (digit-char-p character 16)) (subseq text 1))))
 
@@ -130,6 +134,8 @@ skipped, with a line that says why, so it doesn't hold up the others."
 ;;; Writing themes.lisp
 
 (defun theme-text (name title colors)
+  "The DEFINE-THEME form for the theme NAME, as text. TITLE, what Ghostty calls it, goes in a
+comment. COLORS are from READ-THEME."
   (with-output-to-string (stream)
     (format stream "(define-theme :~A~60T; ~A" name title)
     (loop for (key . keyword) in *keys*
@@ -156,9 +162,11 @@ skipped, with a line that says why, so it doesn't hold up the others."
     themes))
 
 (defun sorted-names (themes)
+  "The names in THEMES, a table like that of COLLECT-THEMES, in alphabetical order."
   (sort (loop for name being the hash-keys of themes collect name) #'string<))
 
 (defun write-themes (themes)
+  "Write THEMES, a table like that of COLLECT-THEMES, to *OUTPUT*, in place of what was there."
   (with-open-file (stream *output* :direction :output :if-exists :supersede)
     (format stream ";;;; themes.lisp — the themes that Ghostty comes with. generate.lisp ~
                     wrote this file, so~%;;;; run that again instead of changing it.~2%~
@@ -181,6 +189,8 @@ skipped, with a line that says why, so it doesn't hold up the others."
                                     (sorted-names before))))))
 
 (defun generate (folders)
+  "Write the themes in FOLDERS to *OUTPUT*, and say what changed. An error if there are none, and
+then the file stays as it was."
   (let ((before (earlier-themes))
         (after (collect-themes folders)))
     (when (zerop (hash-table-count after))

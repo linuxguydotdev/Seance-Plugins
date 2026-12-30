@@ -318,10 +318,11 @@
                                      (keymap-description binding)
                                      (and (member binding *commands*)
                                           (string/= "" (command-summary binding)))))))
-(let ((missing (remove-if-not (lambda (entry) (eql 0 (search "MODAL-" (symbol-name (first entry)))))
-                              (undocumented '(:command)))))
+(let ((missing (remove-if-not (lambda (entry)
+                                (member (search "MODAL-" (symbol-name (first entry))) '(0 1)))
+                              (undocumented))))
   (format t "~{  ~(~A~)~%~}" missing)
-  (check "every command has a label and a docstring that says more than a summary"
+  (check "everything has a docstring, and every command a label and more than a summary"
          (and (null missing)
               (loop for name in *commands*
                     always (or (not (eql 0 (search "MODAL-" (symbol-name name))))
@@ -340,6 +341,8 @@
        (let ((map (make-keymap)))
          (define-keys map "b" 'modal-yank "a" 'modal-yank :description "Mine" "c" 'no-label)
          (equal '(("a" "Mine" t) ("b" "Yank" t) ("c" "no-label" nil)) (which-key-lines map))))
+(check "which-key has docs for everything"
+       (notany (lambda (entry) (search "WHICH-KEY" (symbol-name (first entry)))) (undocumented)))
 (check "the list of keys opens" (progn (call-command 'modal-help) (prog1 *help* (setf *help* nil))))
 (check "loading the plugin again changes nothing"
        (progn (load-quietly (merge-pathnames "../modal.lisp" *test-folder*))
