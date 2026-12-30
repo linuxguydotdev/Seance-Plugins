@@ -318,6 +318,28 @@
                                      (keymap-description binding)
                                      (and (member binding *commands*)
                                           (string/= "" (command-summary binding)))))))
+(let ((missing (remove-if-not (lambda (entry) (eql 0 (search "MODAL-" (symbol-name (first entry)))))
+                              (undocumented '(:command)))))
+  (format t "~{  ~(~A~)~%~}" missing)
+  (check "every command has a label and a docstring that says more than a summary"
+         (and (null missing)
+              (loop for name in *commands*
+                    always (or (not (eql 0 (search "MODAL-" (symbol-name name))))
+                               (let ((lines (uiop:split-string (documentation name 'function)
+                                                               :separator '(#\Newline))))
+                                 (and (<= (length (command-label name)) 28)
+                                      (char= #\. (char (first lines) (1- (length (first lines)))))
+                                      (string= "" (second lines))
+                                      (every (lambda (line) (<= (length line) 95)) lines))))))))
+(check "help lists the keys of normal mode"
+       (and (search "<normal> y" (help-text 'modal-yank))
+            (search "<after y> i w" (help-text 'modal-inner-word))
+            (search "this yanks" (help-text 'modal-down))))
+(load-quietly (merge-pathnames "../which-key.lisp" *test-folder*))
+(check "which-key shows what was written, and otherwise the command's name"
+       (let ((map (make-keymap)))
+         (define-keys map "b" 'modal-yank "a" 'modal-yank :description "Mine" "c" 'no-label)
+         (equal '(("a" "Mine" t) ("b" "Yank" t) ("c" "no-label" nil)) (which-key-lines map))))
 (check "the list of keys opens" (progn (call-command 'modal-help) (prog1 *help* (setf *help* nil))))
 (check "loading the plugin again changes nothing"
        (progn (load-quietly (merge-pathnames "../modal.lisp" *test-folder*))

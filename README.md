@@ -10,9 +10,10 @@ and load them by name in `init.lisp`.
 | `modal.lisp` | Vim's modes: Escape, then vim's keys to move, select and yank, with Space as the leader key |
 | `ghostty-themes/` | Builds a plugin with every theme Ghostty has, about 1,300, and updates it |
 
-`which-key.lisp` needs a Seance that has `binding-text`, from 29 December 2026 or later. It shows
-what each key is for: a command's docstring, what `define-prefix` says about a group of keys, or
-the `:description` that `define-keys` takes for an expression.
+Both need a Seance that has `key-label`, from 30 December 2026 or later. `which-key.lisp` shows
+the few words that were written for each key: the `:label` in a command's definition, the
+`:description` that `define-keys` takes, or what `define-prefix` says about a group of keys, with
+a `+` in front. If nobody wrote any, it's the command's name in a dimmer color.
 
 ## modal
 
