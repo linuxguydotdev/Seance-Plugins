@@ -15,6 +15,18 @@ the few words that were written for each key: the `:label` in a command's defini
 `:description` that `define-keys` takes, or what `define-prefix` says about a group of keys, with
 a `+` in front. If nobody wrote any, it's the command's name in a dimmer color.
 
+## which-key
+
+Keys run down each column, then across. The list fits the window and shows how many
+bindings are hidden in the last slot when it runs out of space. Adjust the defaults
+in `init.lisp` with
+
+```lisp
+(use-plugin :which-key)
+(setf *which-key-max-height* 10      ; rows
+      *which-key-column-width* 40)  ; characters, plus two spaces between columns
+```
+
 ## modal
 
 You type as always until you press Escape at the prompt. Then you're in normal mode: vim's keys
